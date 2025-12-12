@@ -215,6 +215,7 @@ top_modules: List[Union[str, Dict[str, Dict[str, str]]]]
 module_order: List[Union[str, Dict[str, Dict[str, Union[str, List[str]]]]]]
 preserve_module_raw_data: Optional[bool]
 table_sample_merge: Dict[str, List[CleanPatternT]]
+sample_merge: Dict[str, bool] = {}
 
 # Module filename search patterns
 sp: Dict = {}

@@ -34,9 +34,36 @@ class MultiqcModule(BaseMultiqcModule):
         # Find and load reports
         self.porechop_data = dict()
 
+        # Check if merging is enabled for this module
+        should_merge = False
+        if isinstance(config.sample_merge, dict):
+            should_merge = config.sample_merge.get("porechop", False)
+
         # Find all files for porechop
         for f in self.find_log_files("porechop", filehandles=True):
-            self.parse_logs(f)
+            # Parse log file to get raw data and sample name
+            parsed_data, file_s_name = self.parse_logs(f)
+
+            # Skip if no data was parsed
+            if not parsed_data:
+                continue
+
+            # Clean sample name (applies module-scoped patterns if configured)
+            s_name = self.clean_s_name(file_s_name, f)
+
+            # Add data source tracking
+            self.add_data_source(f, s_name=s_name)
+
+            # Decide whether to merge or overwrite
+            if should_merge and s_name in self.porechop_data:
+                # MERGE PATH: Combine data from chunks
+                log.debug(f"Merging data for sample: {s_name}")
+                self._merge_sample_data(s_name, parsed_data)
+            else:
+                # OVERWRITE PATH: Traditional behavior
+                if s_name in self.porechop_data:
+                    log.debug(f"Duplicate sample name found! Overwriting: {s_name}")
+                self.porechop_data[s_name] = parsed_data
 
         self.porechop_data = self.ignore_samples(self.porechop_data)
 
@@ -44,6 +71,9 @@ class MultiqcModule(BaseMultiqcModule):
             raise ModuleNoSamplesFound
 
         log.info(f"Found {len(self.porechop_data)} reports")
+
+        # POST-PROCESSING: Calculate percentages after all merging is complete
+        self._calculate_percentages()
 
         # Superfluous function call to confirm that it is used in this module
         # Replace None with actual version if it is available
@@ -60,7 +90,13 @@ class MultiqcModule(BaseMultiqcModule):
         self.no_adapters_found()
 
     def parse_logs(self, f):
-        """Parsing Logs. Note: careful of ANSI formatting log"""
+        """Parsing Logs. Returns raw counts only - percentages calculated post-merge.
+
+        Note: careful of ANSI formatting log
+
+        Returns:
+            tuple: (data dict, sample name) or (None, None) if no data found
+        """
 
         def get_float(val):
             """Get float from string"""
@@ -70,22 +106,20 @@ class MultiqcModule(BaseMultiqcModule):
             except ValueError:
                 return val
 
+        data = {}
+        s_name = None
+
         for line in f["f"]:
-            # Find line after loading reads, and remove suffixes for sample name
+            # Find line after loading reads to get sample name
             if "Loading reads" in line:
                 s_name = next(f["f"]).rstrip()
-                s_name = self.clean_s_name(s_name, f)
-                self.add_data_source(f, s_name=s_name)
-                if s_name in self.porechop_data:
-                    log.debug(f"Duplicate sample name found! Overwriting: {s_name}")
-                self.porechop_data[s_name] = {}
 
             # Find each valid metric, clean up for plain integer
             # 10,000 reads loaded
             if "reads loaded" in line:
                 reads_loaded = re.search(r"([\d,]+)\s*reads loaded", line)
                 if reads_loaded:
-                    self.porechop_data[s_name]["Input Reads"] = get_float(reads_loaded.group(1))
+                    data["Input Reads"] = get_float(reads_loaded.group(1))
 
             # 7,100 / 10,000 reads had adapters trimmed from their start (425,196 bp removed)
             if "reads had adapters trimmed from their start" in line:
@@ -94,19 +128,10 @@ class MultiqcModule(BaseMultiqcModule):
                     line,
                 )
                 if adapter_start:
-                    self.porechop_data[s_name]["Start Trimmed"] = get_float(adapter_start.group(1))
-                    self.porechop_data[s_name]["Start Trimmed Total"] = get_float(adapter_start.group(2))
-                    self.porechop_data[s_name]["Start Trimmed (bp)"] = get_float(adapter_start.group(3))
-                    self.porechop_data[s_name]["Start Untrimmed"] = (
-                        self.porechop_data[s_name]["Start Trimmed Total"] - self.porechop_data[s_name]["Start Trimmed"]
-                    )
-                    try:
-                        self.porechop_data[s_name]["Start Trimmed Percent"] = (
-                            self.porechop_data[s_name]["Start Trimmed"]
-                            / self.porechop_data[s_name]["Start Trimmed Total"]
-                        ) * 100
-                    except ZeroDivisionError:
-                        pass
+                    data["Start Trimmed"] = get_float(adapter_start.group(1))
+                    data["Start Trimmed Total"] = get_float(adapter_start.group(2))
+                    data["Start Trimmed (bp)"] = get_float(adapter_start.group(3))
+                    data["Start Untrimmed"] = data["Start Trimmed Total"] - data["Start Trimmed"]
 
             # 4,849 / 10,000 reads had adapters trimmed from their end (283,192 bp removed)'
             if "reads had adapters trimmed from their end" in line:
@@ -114,38 +139,87 @@ class MultiqcModule(BaseMultiqcModule):
                     r"([\d,]+)\s*/\s*([\d,]+)\s*reads had adapters trimmed from their end \(([\d,]+) bp removed\)", line
                 )
                 if end_trimmed:
-                    self.porechop_data[s_name]["End Trimmed"] = get_float(end_trimmed.group(1))
-                    self.porechop_data[s_name]["End Trimmed Total"] = get_float(end_trimmed.group(2))
-                    self.porechop_data[s_name]["End Trimmed (bp)"] = get_float(end_trimmed.group(3))
-                    self.porechop_data[s_name]["End Untrimmed"] = (
-                        self.porechop_data[s_name]["End Trimmed Total"] - self.porechop_data[s_name]["End Trimmed"]
-                    )
-                    try:
-                        self.porechop_data[s_name]["End Trimmed Percent"] = (
-                            self.porechop_data[s_name]["End Trimmed"]
-                            / self.porechop_data[s_name]["End Trimmed Total"]
-                            * 100
-                        )
-                    except ZeroDivisionError:
-                        pass
+                    data["End Trimmed"] = get_float(end_trimmed.group(1))
+                    data["End Trimmed Total"] = get_float(end_trimmed.group(2))
+                    data["End Trimmed (bp)"] = get_float(end_trimmed.group(3))
+                    data["End Untrimmed"] = data["End Trimmed Total"] - data["End Trimmed"]
 
             # 7 / 10,000 reads were split based on middle adapters
             if "reads were split based on middle adapters" in line:
                 split_stats = re.search(r"([\d,]+)\s*/\s*([\d,]+)\s*reads were split based on middle adapters", line)
                 if split_stats:
-                    self.porechop_data[s_name]["Middle Split"] = get_float(split_stats.group(1))
-                    self.porechop_data[s_name]["Middle Split Total"] = get_float(split_stats.group(2))
-                    self.porechop_data[s_name]["Middle Not-Split"] = (
-                        self.porechop_data[s_name]["Middle Split Total"] - self.porechop_data[s_name]["Middle Split"]
+                    data["Middle Split"] = get_float(split_stats.group(1))
+                    data["Middle Split Total"] = get_float(split_stats.group(2))
+                    data["Middle Not-Split"] = data["Middle Split Total"] - data["Middle Split"]
+
+        return data, s_name
+
+    def _merge_sample_data(self, s_name, new_data):
+        """
+        Merge new chunk data into existing sample data.
+
+        Numeric fields are summed, non-numeric fields trigger warnings on conflicts.
+
+        Args:
+            s_name: Sample name (after cleaning)
+            new_data: Parsed data from new chunk
+        """
+        existing_data = self.porechop_data[s_name]
+
+        for key, new_value in new_data.items():
+            if key in existing_data:
+                existing_value = existing_data[key]
+
+                # Check if both values are numeric (but not boolean)
+                if isinstance(new_value, (int, float)) and isinstance(existing_value, (int, float)):
+                    if not isinstance(new_value, bool) and not isinstance(existing_value, bool):
+                        # Sum numeric values
+                        existing_data[key] += new_value
+                        continue
+
+                # Handle non-numeric or type mismatches
+                if existing_value != new_value:
+                    log.warning(
+                        f"Conflicting values for '{key}' in sample '{s_name}': "
+                        f"existing={existing_value}, new={new_value}. Keeping existing value."
                     )
-                    try:
-                        self.porechop_data[s_name]["Middle Split Percent"] = (
-                            self.porechop_data[s_name]["Middle Split"]
-                            / self.porechop_data[s_name]["Middle Split Total"]
-                            * 100
-                        )
-                    except ZeroDivisionError:
-                        pass
+            else:
+                # New field not seen before - add it
+                existing_data[key] = new_value
+
+    def _calculate_percentages(self):
+        """
+        Calculate percentage metrics for all samples after merging is complete.
+
+        Adds:
+        - Start Trimmed Percent
+        - End Trimmed Percent
+        - Middle Split Percent
+
+        Handles zero division and type errors gracefully with try/except.
+        """
+        for s_name, data in self.porechop_data.items():
+            # Calculate Start Trimmed Percent
+            if "Start Trimmed" in data and "Start Trimmed Total" in data:
+                try:
+                    data["Start Trimmed Percent"] = (data["Start Trimmed"] / data["Start Trimmed Total"]) * 100
+                except (ZeroDivisionError, TypeError) as e:
+                    log.debug(f"Could not calculate Start Trimmed Percent for {s_name}: {e}")
+
+            # Calculate End Trimmed Percent
+            if "End Trimmed" in data and "End Trimmed Total" in data:
+                try:
+                    # BUG FIX: Use End Trimmed Total (not Start Trimmed Total)
+                    data["End Trimmed Percent"] = (data["End Trimmed"] / data["End Trimmed Total"]) * 100
+                except (ZeroDivisionError, TypeError) as e:
+                    log.debug(f"Could not calculate End Trimmed Percent for {s_name}: {e}")
+
+            # Calculate Middle Split Percent
+            if "Middle Split" in data and "Middle Split Total" in data:
+                try:
+                    data["Middle Split Percent"] = (data["Middle Split"] / data["Middle Split Total"]) * 100
+                except (ZeroDivisionError, TypeError) as e:
+                    log.debug(f"Could not calculate Middle Split Percent for {s_name}: {e}")
 
     def porechop_general_stats(self):
         """Porechop General Stats Table"""

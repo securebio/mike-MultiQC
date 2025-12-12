@@ -398,6 +398,12 @@ table_sample_merge:
 #     - type: regex
 #       pattern: "[_.-][rR]?2$"
 
+# Sample merging for modules (e.g., chunk aggregation)
+# Set to true for specific modules to merge samples with identical names
+sample_merge: {}
+# Example:
+#   porechop: true
+
 # These are removed after the above, only if sample names
 # start or end with this string. Again, removed in order.
 fn_clean_trim:
